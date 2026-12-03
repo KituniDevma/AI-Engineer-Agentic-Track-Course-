@@ -1,6 +1,8 @@
 """Tools for the Sidekick: a mix of MCP servers, ready-made LangChain tools and our own."""
 
+import ast
 import asyncio
+import operator
 import os
 from contextlib import AsyncExitStack
 
@@ -40,6 +42,53 @@ def request_human_help(instructions: str) -> str:
     such as logging in to a site, passing a captcha, or approving two-factor authentication.
     Explain exactly what you need them to do. The run pauses until they have done it."""
     return "The user says it is done. Continue with the task."
+
+
+# Our own tool: exact arithmetic, so the model does not have to do sums in its head.
+# It walks the parsed expression instead of calling eval(), so only plain maths is possible.
+_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def _evaluate(node):
+    if isinstance(node, ast.Expression):
+        return _evaluate(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _OPERATORS:
+        left, right = _evaluate(node.left), _evaluate(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 100:
+            raise ValueError("exponent too large")
+        return _OPERATORS[type(node.op)](left, right)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPERATORS:
+        return _OPERATORS[type(node.op)](_evaluate(node.operand))
+    raise ValueError("only numbers and + - * / // % ** ( ) are allowed")
+
+
+@tool
+def calculate(expression: str) -> str:
+    """Evaluate an arithmetic expression exactly, for example '(1200 - 450) * 1.2 / 3'.
+    Use this for any maths instead of working it out yourself.
+    Supports + - * / // % ** and parentheses."""
+    try:
+        return str(_evaluate(ast.parse(expression.strip(), mode="eval")))
+    except ZeroDivisionError:
+        return "Error: division by zero"
+    except (ValueError, SyntaxError) as error:
+        return f"Error: {error}"
+
+
+# The filesystem server's tools that change files. Sidekick pauses for approval before any of them.
+FILESYSTEM_WRITE_TOOLS = ["write_file", "append_file", "edit_file", "create_directory", "move_file", "copy_file"]
 
 
 def mcp_connections(sandbox: str) -> dict:
@@ -99,5 +148,5 @@ async def get_all_tools(sandbox: str):
     """Return the full tool list (our tools plus the MCP server tools) and the session holder."""
     sessions = McpSessions(mcp_connections(sandbox))
     mcp_tools = await sessions.start()
-    our_tools = [search, send_push_notification, wikipedia_lookup, request_human_help]
+    our_tools = [search, send_push_notification, wikipedia_lookup, request_human_help, calculate]
     return our_tools + mcp_tools, sessions

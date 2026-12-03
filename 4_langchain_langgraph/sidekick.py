@@ -13,7 +13,7 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -26,9 +26,20 @@ from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from sidekick_tools import get_all_tools
+from sidekick_tools import FILESYSTEM_WRITE_TOOLS, get_all_tools
 
 load_dotenv(override=True)
+
+# One place to change the model for the worker and the evaluator; set SIDEKICK_MODEL to override it
+MODEL = os.getenv("SIDEKICK_MODEL", "gemini-3.5-flash-lite")
+
+# Tools that need your say-so before they run: notifications, handing you the browser,
+# and every tool that changes a file in the sandbox
+APPROVAL_REQUIRED = {
+    "send_push_notification": True,
+    "request_human_help": True,
+    **{name: True for name in FILESYSTEM_WRITE_TOOLS},
+}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SANDBOX = os.path.join(HERE, "sandbox")
@@ -44,7 +55,8 @@ class EvaluatorOutput(BaseModel):
 
 
 WORKER_PROMPT = """You are Sidekick, a capable personal assistant who completes tasks for the user.
-You have a real web browser, a sandbox filesystem, web search, Wikipedia, and the ability to send push notifications.
+You have a real web browser, a sandbox filesystem, web search, Wikipedia, a calculator for exact arithmetic,
+and the ability to send push notifications. Writing or changing a file needs the user's approval, so expect a pause.
 When you use the browser, navigate to a page and read it with a snapshot rather than clicking around unnecessarily.
 Dismiss cookie banners and popups yourself by clicking in the browser. If you reach something only a human can do,
 like logging in, a captcha, or two-factor authentication, use the request_human_help tool to tell the user exactly
@@ -89,7 +101,7 @@ class Sidekick:
         os.makedirs(SANDBOX, exist_ok=True)
         self.tools, self.sessions = await get_all_tools(SANDBOX)
         self.worker = create_agent(
-            model="openai:gpt-5.4-mini",
+            model=f"google_genai:{MODEL}",
             tools=self.tools,
             system_prompt=f"{WORKER_PROMPT}\nToday is {datetime.now():%A %d %B %Y}.",
             middleware=[
@@ -98,13 +110,11 @@ class Sidekick:
                 PIIMiddleware("email"),
                 PIIMiddleware("credit_card", apply_to_tool_results=True),
                 ModelCallLimitMiddleware(run_limit=30),
-                HumanInTheLoopMiddleware(
-                    interrupt_on={"send_push_notification": True, "request_human_help": True}
-                ),
+                HumanInTheLoopMiddleware(interrupt_on=APPROVAL_REQUIRED),
             ],
             checkpointer=self.memory,
         )
-        self.evaluator = ChatOpenAI(model="gpt-5.4-mini").with_structured_output(EvaluatorOutput)
+        self.evaluator = ChatGoogleGenerativeAI(model=MODEL).with_structured_output(EvaluatorOutput)
 
     async def evaluate(
         self, message: str, success_criteria: str, last_reply: str, tools_used: list[str]
@@ -166,7 +176,7 @@ needs clarification, or seems stuck. Give brief, concrete feedback."""
                 return history + [{"role": "assistant", "content": f"Waiting for your approval:\n{described}"}]
 
             self.paused = False
-            reply = result["messages"][-1].content
+            reply = result["messages"][-1].text  # Gemini 3 returns content blocks; .text is the plain string
             tools_used = [
                 call["name"] for m in result["messages"] for call in (getattr(m, "tool_calls", None) or [])
             ]
